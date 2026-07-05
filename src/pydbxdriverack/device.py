@@ -73,10 +73,10 @@ class PA2Device:
 
     async def async_get_preset_names(self, max_slots: int = 50) -> dict[int, str]:
         """Discover preset names by querying slot sequences until an error."""
-        presets = {}
+        presets: dict[int, str] = {}
         for slot in range(1, max_slots + 1):
             try:
-                name = await self._conn.request("get", f"{PATH_PRESET_NAME_PREFIX}{slot}")
+                name = str(await self._conn.request("get", f"{PATH_PRESET_NAME_PREFIX}{slot}"))
                 if name:
                     presets[slot] = name
             except Exception:
@@ -195,13 +195,13 @@ class PA2Device:
         # you can temporarily hook futures or just use the device subscriptions.
         # Below is a quick sync-wrapper pattern to fetch all at once.
 
-        results = {}
+        results: dict[str, str] = {}
         for path in paths:
             try:
                 # We use synchronous 'get' here for a reliable API return format.
                 # In a high-speed HA UI, you would bind callbacks to connection.subscribe
                 # and use connection.send_asyncget(path).
-                results[path] = await self._conn.request("get", path)
+                results[path] = str(await self._conn.request("get", path))
             except PA2ConnectionError:
                 results[path] = "error"
 
