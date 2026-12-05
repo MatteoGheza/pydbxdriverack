@@ -4,6 +4,12 @@ PORT = 19272
 DEFAULT_USER = "administrator"
 DEFAULT_PASS = "administrator"
 
+# Seconds to wait for the device to answer a get/set before giving up.
+DEFAULT_REQUEST_TIMEOUT = 5.0
+
+# The PA2 exposes preset slots 1..36 (confirmed on real hardware captures).
+MAX_PRESET_SLOTS = 36
+
 # Protocol verbs
 VERB_GET = "get"
 VERB_ASYNCGET = "asyncget"
@@ -34,3 +40,7 @@ VAL_ON = "On"
 VAL_OFF = "Off"
 VAL_TRUE = "1"
 VAL_FALSE = "0"
+
+# The PA2 accepts "1"/"0" on set but answers get/subr with "On"/"Off";
+# accept any of these spellings when parsing a boolean.
+TRUTHY_VALUES = frozenset({"on", "1", "true", "yes"})

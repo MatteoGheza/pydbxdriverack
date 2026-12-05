@@ -1,10 +1,13 @@
 """Data models for interacting with the PA2 Device."""
 
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
-from .connection import PA2Connection, PA2ConnectionError
+from .connection import PA2Connection, PA2DeviceError
 from .const import (
+    BANDS,
     CHANNELS,
+    MAX_PRESET_SLOTS,
     PATH_AFS_ENABLE,
     PATH_AFS_MODE,
     PATH_CLASS_NAME,
@@ -15,11 +18,27 @@ from .const import (
     PATH_PRESET_NAME_PREFIX,
     PATH_RECALL_PRESET,
     PATH_SOFTWARE_VER,
+    TRUTHY_VALUES,
     VAL_FALSE,
     VAL_OFF,
     VAL_ON,
     VAL_TRUE,
 )
+
+AFS_CLEARED = "-"
+
+
+def parse_bool(value: Any) -> bool:
+    """Parse a device boolean ("On"/"Off", "1"/"0", "True"/"False")."""
+    return str(value).strip().lower() in TRUTHY_VALUES
+
+
+def parse_preset(value: Any) -> int | None:
+    """Parse a preset slot number, returning None if it is not a number."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
 
 
 class PA2Device:
@@ -38,57 +57,188 @@ class PA2Device:
         self.num_bands: int = 2
         self.mono_sub: bool = False
 
-        # Live State
-        self.current_preset: Optional[int] = None
+        # Live State (kept current by device pushes, see async_subscribe_state)
+        self.current_preset: int | None = None
+        self.mutes: dict[str, dict[str, bool]] = {
+            band: dict.fromkeys(CHANNELS, False) for band in BANDS
+        }
+        self.afs_enabled: bool | None = None
+        self.afs_mode: str | None = None
 
-        # Expose subscriptions to allow HA to hook into state pushes
-        self._conn.subscribe(PATH_CURRENT_PRESET, self._handle_preset_change)
+        # AFS monitor state: band -> last value seen, plus the callbacks we
+        # registered so a re-run (e.g. after reconnect) does not stack duplicates.
+        self._afs_last: dict[int, str] = {}
+        self._afs_callbacks: dict[str, Callable] = {}
 
-    async def async_update_info(self):
-        """Fetch base hardware info and topology. Call this once after connecting."""
+        self._listeners: list[Callable[[], None]] = []
+        # path -> handler for every pushed value we track
+        self._state_handlers: dict[str, Callable[[str], None]] = {
+            PATH_CURRENT_PRESET: self._handle_preset_change,
+            PATH_NUM_BANDS: self._handle_num_bands,
+            PATH_MONO_SUB: self._handle_mono_sub,
+            PATH_AFS_ENABLE: self._handle_afs_enable,
+            PATH_AFS_MODE: self._handle_afs_mode,
+        }
+        for band in BANDS:
+            for channel in CHANNELS:
+                self._state_handlers[self._mute_path(band, channel)] = self._make_mute_handler(
+                    band, channel
+                )
+        for path, handler in self._state_handlers.items():
+            self._conn.subscribe(path, handler)
+
+    # --- PUSHED STATE ---
+
+    def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call ``listener`` whenever a pushed value changes. Returns a remove function."""
+        self._listeners.append(listener)
+
+        def remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return remove
+
+    def _notify(self) -> None:
+        for listener in list(self._listeners):
+            listener()
+
+    async def async_subscribe_state(self) -> None:
+        """Ask the device to push preset, topology, mute and AFS changes.
+
+        The PA2 answers every ``sub`` with the current value, so after this call
+        the attributes are populated without polling. Call it again after a
+        reconnect: subscriptions do not survive a new TCP session.
+        """
+        for path in self._state_handlers:
+            await self._conn.send_sub(path)
+
+    def _make_mute_handler(self, band: str, channel: str) -> Callable[[str], None]:
+        def handler(value: str) -> None:
+            muted = parse_bool(value)
+            if self.mutes[band][channel] != muted:
+                self.mutes[band][channel] = muted
+                self._notify()
+
+        return handler
+
+    def _handle_num_bands(self, value: str) -> None:
+        bands = parse_preset(value)
+        if bands is not None and bands != self.num_bands:
+            self.num_bands = bands
+            self._notify()
+
+    def _handle_mono_sub(self, value: str) -> None:
+        mono = parse_bool(value)
+        if mono != self.mono_sub:
+            self.mono_sub = mono
+            self._notify()
+
+    def _handle_afs_enable(self, value: str) -> None:
+        enabled = parse_bool(value)
+        if enabled != self.afs_enabled:
+            self.afs_enabled = enabled
+            self._notify()
+
+    def _handle_afs_mode(self, value: str) -> None:
+        if value and value != self.afs_mode:
+            self.afs_mode = value
+            self._notify()
+
+    @property
+    def active_bands(self) -> list[str]:
+        """Output bands present in the current preset's crossover topology."""
+        bands = ["High", "Low"]
+        if self.num_bands == 3 or (self.num_bands == 2 and self.mono_sub):
+            bands.append("Mid")
+        return bands
+
+    def as_dict(self) -> dict[str, Any]:
+        """Snapshot of the hardware info and live state."""
+        return {
+            "device_name": self.device_name,
+            "class_name": self.class_name,
+            "software_version": self.software_version,
+            "num_bands": self.num_bands,
+            "mono_sub": self.mono_sub,
+            "current_preset": self.current_preset,
+            "afs_enabled": self.afs_enabled,
+            "afs_mode": self.afs_mode,
+            "mutes": {band: dict(channels) for band, channels in self.mutes.items()},
+        }
+
+    async def async_update_info(self) -> dict[str, Any]:
+        """Fetch hardware info, topology and current preset.
+
+        Call this after connecting and after a preset change (the band topology
+        depends on the preset). Returns the same data as :meth:`as_dict`.
+        """
         self.device_name = str(await self._conn.request("get", PATH_DEVICE_NAME))
         self.class_name = str(await self._conn.request("get", PATH_CLASS_NAME))
         self.software_version = str(await self._conn.request("get", PATH_SOFTWARE_VER))
 
         try:
             self.num_bands = int(str(await self._conn.request("get", PATH_NUM_BANDS)))
-        except Exception:
+        except (PA2DeviceError, ValueError):
             pass
 
         try:
-            mono_str = await self._conn.request("get", PATH_MONO_SUB)
-            self.mono_sub = mono_str == VAL_TRUE
-        except Exception:
+            self.mono_sub = parse_bool(await self._conn.request("get", PATH_MONO_SUB))
+        except PA2DeviceError:
             pass
 
         # Ensure we subscribe to current preset changes
         await self._conn.send_sub(PATH_CURRENT_PRESET)
+        await self.async_get_current_preset()
 
-    def _handle_preset_change(self, value: str):
+        return self.as_dict()
+
+    def _handle_preset_change(self, value: str) -> None:
         """Internal callback for when the preset changes live."""
-        if value and value.isdigit():
-            self.current_preset = int(value)
+        preset = parse_preset(value)
+        if preset is not None and preset != self.current_preset:
+            self.current_preset = preset
+            self._notify()
 
     # --- PRESETS ---
 
-    async def async_get_preset_names(self, max_slots: int = 50) -> dict[int, str]:
-        """Discover preset names by querying slot sequences until an error."""
+    async def async_get_current_preset(self) -> int | None:
+        """Read the active preset slot from the device.
+
+        Falls back to the last value pushed by the device (subr) if the device
+        answers with an error or a non-numeric value. Timeouts and connection
+        errors are raised.
+        """
+        try:
+            preset = parse_preset(await self._conn.request("get", PATH_CURRENT_PRESET))
+        except PA2DeviceError:
+            preset = None
+        if preset is not None:
+            self.current_preset = preset
+        return self.current_preset
+
+    async def async_get_preset_names(self, max_slots: int = MAX_PRESET_SLOTS) -> dict[int, str]:
+        """Read preset names for slots 1..max_slots, stopping at the first error."""
         presets: dict[int, str] = {}
         for slot in range(1, max_slots + 1):
             try:
                 name = str(await self._conn.request("get", f"{PATH_PRESET_NAME_PREFIX}{slot}"))
-                if name:
-                    presets[slot] = name
-            except Exception:
+            except PA2DeviceError:
                 # Reached end of preset list
                 break
+            if name:
+                presets[slot] = name
         return presets
 
     async def async_recall_preset(self, slot: int):
-        """Recall a preset and wait for confirmation."""
+        """Recall a preset. The new preset is reported via the CurrentPreset push."""
         await self._conn.request("set", PATH_RECALL_PRESET, str(slot), False)
 
     # --- MUTES ---
+
+    @staticmethod
+    def _mute_path(band: str, channel: str) -> str:
+        return rf"\\Preset\OutputGains\SV\{band}{channel}OutputMute"
 
     async def async_set_mute(self, band: str, channel: str, is_muted: bool):
         """Mute or unmute a specific band/channel.
@@ -96,25 +246,27 @@ class PA2Device:
         channel: 'Left', 'Right'
         """
         val = VAL_TRUE if is_muted else VAL_FALSE
-        path = rf"\\Preset\OutputGains\SV\{band}{channel}OutputMute"
-        await self._conn.request("set", path, val)
+        await self._conn.request("set", self._mute_path(band, channel), val)
+
+    async def _async_set_all_mutes(self, is_muted: bool):
+        for band in self.active_bands:
+            for channel in CHANNELS:
+                await self.async_set_mute(band, channel, is_muted)
+
+    async def async_mute_all(self):
+        """Mute all configured output bands."""
+        await self._async_set_all_mutes(True)
 
     async def async_unmute_all(self):
         """Unmute all configured output bands."""
-        bands_to_unmute = ["High", "Low"]
-        if self.num_bands == 3 or (self.num_bands == 2 and self.mono_sub):
-            bands_to_unmute.append("Mid")
-
-        for band in bands_to_unmute:
-            for channel in CHANNELS:
-                path = rf"\\Preset\OutputGains\SV\{band}{channel}OutputMute"
-                await self._conn.request("set", path, VAL_FALSE)
+        await self._async_set_all_mutes(False)
 
     async def async_get_mute_state(self, band: str, channel: str) -> bool:
-        """Poll the current mute state of a band/channel."""
-        path = rf"\\Preset\OutputGains\SV\{band}{channel}OutputMute"
-        resp = await self._conn.request("get", path)
-        return bool(resp == VAL_ON)
+        """Poll the current mute state of a band/channel.
+
+        The PA2 answers "On"/"Off" even though it accepts "1"/"0" on set.
+        """
+        return parse_bool(await self._conn.request("get", self._mute_path(band, channel)))
 
     # --- ADVANCED FEEDBACK SUPPRESSION (AFS) ---
 
@@ -122,7 +274,7 @@ class PA2Device:
         """Fetch current AFS status and mode."""
         enabled = await self._conn.request("get", PATH_AFS_ENABLE)
         mode = await self._conn.request("get", PATH_AFS_MODE)
-        return {"enabled": enabled == VAL_ON, "mode": mode}
+        return {"enabled": parse_bool(enabled), "mode": mode}
 
     async def async_set_afs_enabled(self, enabled: bool):
         """Enable or disable AFS."""
@@ -139,24 +291,31 @@ class PA2Device:
         """
         Listen for live AFS filter allocations (Larsen effect).
         Callback signature: func(band_index: int, frequency: str, active: bool)
+
+        The callback fires only when a band's value changes. On subscribe the
+        PA2 pushes "-" for every free filter; those are not reported as
+        "cleared" events. Safe to call again after a reconnect.
         """
+        for path, cb in self._afs_callbacks.items():
+            self._conn.unsubscribe(path, cb)
+        self._afs_callbacks.clear()
+
+        def create_cb(band_idx: int):
+            def cb(val: str):
+                val = (val or AFS_CLEARED).strip() or AFS_CLEARED
+                previous = self._afs_last.get(band_idx, AFS_CLEARED)
+                self._afs_last[band_idx] = val
+                if val == previous:
+                    return
+                callback(band_idx, val, val != AFS_CLEARED)
+
+            return cb
+
         for i in range(1, 13):
-            # The exact path the device uses for the frequency parameter
             path = rf"\\Preset\Afs\SV\Band_{i}_Frequency"
-
-            # We use a factory function to properly bind the loop variable 'i'
-            def create_cb(band_idx):
-                def cb(val):
-                    # If the value is "-", the filter has been cleared
-                    active = val != "-"
-                    callback(band_idx, val, active)
-
-                return cb
-
-            # Register the callback in the connection router
-            self._conn.subscribe(path, create_cb(i))
-
-            # Subscribe to the path so the device knows to push updates to us
+            cb = create_cb(i)
+            self._afs_callbacks[path] = cb
+            self._conn.subscribe(path, cb)
             await self._conn.send_sub(path)
 
     # --- METERS & LIMITERS ---
@@ -173,7 +332,7 @@ class PA2Device:
         return ""
 
     async def async_poll_meters(self) -> dict[str, dict[str, Any]]:
-        """Fire asyncget requests for all relevant meters to poll current status."""
+        """Read input, output and limiter meters for the active bands."""
         paths = [
             self._meter_path("input", channel="Left"),
             self._meter_path("input", channel="Right"),
@@ -181,28 +340,19 @@ class PA2Device:
             self._meter_path("clip", channel="Right"),
         ]
 
-        active_bands = ["High", "Low"]
-        if self.num_bands == 3 or (self.num_bands == 2 and self.mono_sub):
-            active_bands.append("Mid")
-
+        active_bands = self.active_bands
         for band in active_bands:
             paths.append(self._meter_path("limiter", band=band))
             for channel in CHANNELS:
                 paths.append(self._meter_path("output", band=band, channel=channel))
 
-        # Because we poll continuously in HA, we just send asyncget.
-        # State drops into the read_loop. To capture them cleanly in this function,
-        # you can temporarily hook futures or just use the device subscriptions.
-        # Below is a quick sync-wrapper pattern to fetch all at once.
-
         results: dict[str, str] = {}
         for path in paths:
             try:
-                # We use synchronous 'get' here for a reliable API return format.
-                # In a high-speed HA UI, you would bind callbacks to connection.subscribe
-                # and use connection.send_asyncget(path).
                 results[path] = str(await self._conn.request("get", path))
-            except PA2ConnectionError:
+            except PA2DeviceError:
+                # Normal for meters of a band the active preset does not use.
+                # Timeouts and connection errors propagate: the device is gone.
                 results[path] = "error"
 
         return self._parse_meter_results(results, active_bands)
@@ -223,8 +373,8 @@ class PA2Device:
         # Populate input meters
         for ch in CHANNELS:
             data["input"][ch]["level"] = raw_data.get(self._meter_path("input", channel=ch))
-            data["input"][ch]["clip"] = (
-                raw_data.get(self._meter_path("clip", channel=ch)) == VAL_TRUE
+            data["input"][ch]["clip"] = parse_bool(
+                raw_data.get(self._meter_path("clip", channel=ch))
             )
 
         # Populate output meters and limiters
@@ -237,7 +387,7 @@ class PA2Device:
 
             lim_val = raw_data.get(self._meter_path("limiter", band=band))
             data["limiter"][band] = {
-                "triggered": lim_val != "Under" and lim_val is not None,
+                "triggered": lim_val not in (None, "Under", "error"),
                 "raw_value": lim_val,
             }
 

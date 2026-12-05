@@ -132,9 +132,12 @@ dmypy.json
 
 # UV specific
 .venv/
-uv.lock
 
 # Test/temporary files
 .gemini
 test.html
-wireshark_tests
+wireshark_tests/
+
+# Packet captures can contain LAN addresses and passwords
+*.pcap
+*.pcapng

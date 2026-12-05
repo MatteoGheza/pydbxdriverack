@@ -1,19 +1,29 @@
+"""Asyncio client for the dbx DriveRack PA2."""
+
 import importlib.metadata
 
-from .connection import PA2AuthError, PA2Connection, PA2ConnectionError
+from .connection import (
+    PA2AuthError,
+    PA2Connection,
+    PA2ConnectionError,
+    PA2DeviceError,
+    PA2TimeoutError,
+)
 from .device import PA2Device
 from .discovery import async_discover_devices
 
 try:
     __version__ = importlib.metadata.version("pydbxdriverack")
 except importlib.metadata.PackageNotFoundError:
-    __version__ = "0.0.1"
+    __version__ = "0.0.0"
 
 __all__ = [
+    "PA2AuthError",
     "PA2Connection",
     "PA2ConnectionError",
-    "PA2AuthError",
     "PA2Device",
-    "async_discover_devices",
+    "PA2DeviceError",
+    "PA2TimeoutError",
     "__version__",
+    "async_discover_devices",
 ]

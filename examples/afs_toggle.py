@@ -8,11 +8,11 @@ from pydbxdriverack.device import PA2Device
 from pydbxdriverack.discovery import async_discover_devices
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("afs_test")
+logger = logging.getLogger("afs_toggle")
 
 
-async def test_afs(host: str):
-    conn = PA2Connection(host, password="administrator")
+async def toggle_afs(host: str, password: str):
+    conn = PA2Connection(host, password=password)
     await conn.connect()
     device = PA2Device(conn)
 
@@ -40,6 +40,7 @@ async def test_afs(host: str):
 async def main():
     parser = argparse.ArgumentParser(description="Test PA2 driver library.")
     parser.add_argument("--host", help="Fixed IP address of the DriveRack PA2")
+    parser.add_argument("--password", default="administrator", help="Device password")
     args = parser.parse_args()
 
     target_host = args.host
@@ -52,7 +53,7 @@ async def main():
         target_host = ips[0]
         logger.info(f"Discovered: {target_host}")
 
-    await test_afs(target_host)
+    await toggle_afs(target_host, args.password)
 
 
 if __name__ == "__main__":

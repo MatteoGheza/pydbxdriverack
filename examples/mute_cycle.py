@@ -8,12 +8,12 @@ from pydbxdriverack.device import PA2Device
 from pydbxdriverack.discovery import async_discover_devices
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("test_script")
+logger = logging.getLogger("mute_cycle")
 
 
-async def run_test(host: str):
+async def run_cycle(host: str, password: str):
     # 1. Connect and Authenticate
-    conn = PA2Connection(host, password="administrator")
+    conn = PA2Connection(host, password=password)
     await conn.connect()
 
     device = PA2Device(conn)
@@ -31,10 +31,10 @@ async def run_test(host: str):
     await device.async_set_mute("Low", "Left", False)
     await device.async_set_mute("Low", "Right", False)
 
-    # 4. Wait 10s and Mute All
+    # 4. Wait 5s and mute everything
     await asyncio.sleep(5)
     logger.info("Muting ALL bands...")
-    await device.async_unmute_all()
+    await device.async_mute_all()
 
     # 5. Recall preset
     preset = 3
@@ -52,6 +52,7 @@ async def run_test(host: str):
 async def main():
     parser = argparse.ArgumentParser(description="Test PA2 driver library.")
     parser.add_argument("--host", help="Fixed IP address of the DriveRack PA2")
+    parser.add_argument("--password", default="administrator", help="Device password")
     args = parser.parse_args()
 
     target_host = args.host
@@ -64,7 +65,7 @@ async def main():
         target_host = ips[0]
         logger.info(f"Discovered: {target_host}")
 
-    await run_test(target_host)
+    await run_cycle(target_host, args.password)
 
 
 if __name__ == "__main__":

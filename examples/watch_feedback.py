@@ -14,20 +14,20 @@ logger = logging.getLogger("larsen_monitor")
 def on_larsen_detected(band: int, freq: str, active: bool):
     """Callback fired whenever the PA2 allocates or clears an AFS filter."""
     if active:
-        print(f"🚨 LARSEN DETECTED! AFS deployed Band {band} at {freq}!")
+        print(f"Feedback: AFS filter {band} at {freq}!")
     else:
-        print(f"♻️ AFS Band {band} cleared/reset.")
+        print(f"AFS filter {band} released.")
 
 
-async def run_monitor(host: str):
-    conn = PA2Connection(host, password="administrator")
+async def run_monitor(host: str, password: str):
+    conn = PA2Connection(host, password=password)
     await conn.connect()
 
     device = PA2Device(conn)
     await device.async_update_info()
 
     logger.info(f"Connected to {device.device_name}. Listening for feedback...")
-    print("🎤 Make some noise and cause some feedback to test! (Press Ctrl+C to exit)")
+    print("Waiting for AFS filters (Ctrl+C to exit)")
 
     # Hook up our callback function
     await device.async_monitor_afs_filters(on_larsen_detected)
@@ -45,6 +45,7 @@ async def run_monitor(host: str):
 async def main():
     parser = argparse.ArgumentParser(description="Monitor PA2 for Larsen/Feedback.")
     parser.add_argument("--host", help="Fixed IP address of the DriveRack PA2")
+    parser.add_argument("--password", default="administrator", help="Device password")
     args = parser.parse_args()
 
     target_host = args.host
@@ -55,7 +56,7 @@ async def main():
             return
         target_host = ips[0]
 
-    await run_monitor(target_host)
+    await run_monitor(target_host, args.password)
 
 
 if __name__ == "__main__":

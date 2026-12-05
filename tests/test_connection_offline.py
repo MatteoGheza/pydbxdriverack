@@ -1,6 +1,8 @@
 import asyncio
+from collections import deque
 
 import pytest
+
 from pydbxdriverack.connection import PA2Connection, PA2ConnectionError
 
 
@@ -25,7 +27,7 @@ async def test_disconnect_fails_pending_requests():
     conn = PA2Connection("127.0.0.1")
 
     future = asyncio.get_running_loop().create_future()
-    conn._pending_requests["\\\\Path"] = future
+    conn._pending_requests["\\\\Path"] = deque([future])
 
     await conn.disconnect()
 
